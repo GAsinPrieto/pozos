@@ -329,7 +329,9 @@ export default function App() {
           );
 
           const isFirstBase = !existingHasBase && layers.length === 0 && i === 0;
-          const offsetIdx = layers.length + i;
+          const existingBase = layers.find((l) => l.isBase) ?? layers[0];
+          const initX = isFirstBase ? 0 : (existingBase?.transform.x ?? 0);
+          const initY = isFirstBase ? 0 : (existingBase?.transform.y ?? 0);
 
           const newLayer: PhotoLayer = {
             id: layerId,
@@ -340,11 +342,11 @@ export default function App() {
             visible: true,
             locked: isFirstBase,
             isBase: isFirstBase,
-            opacity: isFirstBase ? 1 : 0.75,
+            opacity: isFirstBase ? 1 : 0.72,
             blendMode: 'source-over',
             transform: {
-              x: isFirstBase ? 0 : offsetIdx * 60,
-              y: isFirstBase ? 0 : offsetIdx * 40,
+              x: initX,
+              y: initY,
               scale: 1,
               rotation: 0,
             },
@@ -368,11 +370,59 @@ export default function App() {
           fitViewToLayers(nextLayers);
         }
 
-        // Automatically propose overlap for newly added non-base photo!
+        // Automatically align all newly added non-base photos!
         const ref = nextLayers.find((l) => l.isBase) ?? nextLayers[0];
-        const candidateToAlign = addedLayers.find((l) => l.id !== ref.id);
-        if (ref && candidateToAlign) {
-          await proposeAlignmentForLayer(candidateToAlign, ref, true);
+        const newOverlays = addedLayers.filter((l) => l.id !== ref.id);
+        if (ref && newOverlays.length === 1) {
+          await proposeAlignmentForLayer(newOverlays[0], ref, true);
+        } else if (ref && newOverlays.length > 1) {
+          const alreadyAligned = layers
+            .filter((l) => l.id !== ref.id && l.alignedWith)
+            .map((l) => ({ layerId: l.id, transform: l.transform }));
+
+          const { aligned, failedLayerIds } = await cvClient.alignBatch(
+            ref.id,
+            ref.transform,
+            newOverlays.map((l) => l.id),
+            alreadyAligned,
+            (message, percent) => setBusyStatus({ message, percent })
+          );
+
+          if (aligned.length > 0) {
+            const alignedById = new Map(aligned.map((a) => [a.layerId, a]));
+            const updatedAll = nextLayers.map((l) => {
+              const entry = alignedById.get(l.id);
+              if (!entry) return l;
+              return {
+                ...l,
+                visible: true,
+                transform: entry.hypothesis.proposedTransform,
+                alignedWith: {
+                  referenceLayerId: entry.referenceLayerId,
+                  confidence: entry.hypothesis.confidence,
+                  inliers: entry.hypothesis.inliers,
+                  method: 'auto' as const,
+                },
+              };
+            });
+            setLayers(updatedAll);
+            fitViewToLayers(updatedAll);
+
+            const avgConf = Math.round(
+              (aligned.reduce((s, a) => s + a.hypothesis.confidence, 0) / aligned.length) * 100
+            );
+            showToast(
+              failedLayerIds.length === 0
+                ? `${aligned.length}/${newOverlays.length} fotos superpuestas automáticamente (confianza media ${avgConf}%).`
+                : `${aligned.length}/${newOverlays.length} fotos superpuestas automáticamente (${failedLayerIds.length} requieren «Puntos guía» o ajuste manual).`,
+              failedLayerIds.length === 0 ? 'success' : 'info'
+            );
+          } else {
+            showToast(
+              'No se pudieron alinear automáticamente. Usa «Auto» en cada capa o «Puntos guía» (2+ clics).',
+              'warn'
+            );
+          }
         } else {
           showToast(
             `${addedLayers.length} foto añadida como base. Sube otra foto para superponerla automáticamente.`,
@@ -404,81 +454,90 @@ export default function App() {
 
   const handleAnalyzeAll = useCallback(async () => {
     if (!baseLayer || layers.length < 2) return;
-    setBusyStatus({ message: 'Identificando similitudes entre todas las fotos...', percent: 20 });
+    const overlays = layers.filter((l) => l.id !== baseLayer.id);
+    if (overlays.length === 1) {
+      await proposeAlignmentForLayer(overlays[0], baseLayer, false);
+      return;
+    }
+
+    setBusyStatus({ message: 'Identificando y superponiendo todas las fotos...', percent: 15 });
     try {
-      const summaries = await cvClient.analyzeAll(
+      const { aligned, failedLayerIds } = await cvClient.alignBatch(
         baseLayer.id,
         baseLayer.transform,
-        layers.map((l) => l.id),
+        overlays.map((l) => l.id),
+        [],
         (message, percent) => setBusyStatus({ message, percent })
       );
 
-      const map = new Map<string, PhotoPairMatchSummary>();
-      for (const s of summaries) {
-        map.set(s.layerBId, s);
+      const summaryMap = new Map<string, PhotoPairMatchSummary>();
+      const alignedById = new Map(aligned.map((a) => [a.layerId, a]));
+
+      for (const a of aligned) {
+        summaryMap.set(a.layerId, {
+          layerAId: a.referenceLayerId,
+          layerBId: a.layerId,
+          visualSimilarity: a.hypothesis.overlapNcc,
+          featureMatches: a.hypothesis.totalMatches,
+          inliers: a.hypothesis.inliers,
+          confidence: a.hypothesis.confidence,
+          recommended: true,
+          hypothesis: a.hypothesis,
+        });
       }
-      setPairSummaries(map);
+      setPairSummaries(summaryMap);
 
-      // Pick best unaligned match to propose right away
-      const bestMatch = summaries
-        .filter((s) => s.recommended && s.hypothesis)
-        .sort((a, b) => b.confidence - a.confidence)[0];
+      if (aligned.length > 0) {
+        const updatedLayers = layers.map((l) => {
+          const entry = alignedById.get(l.id);
+          if (!entry) return l;
+          return {
+            ...l,
+            visible: true,
+            opacity: l.opacity > 0.88 ? 0.72 : l.opacity,
+            transform: entry.hypothesis.proposedTransform,
+            alignedWith: {
+              referenceLayerId: entry.referenceLayerId,
+              confidence: entry.hypothesis.confidence,
+              inliers: entry.hypothesis.inliers,
+              method: 'auto' as const,
+            },
+          };
+        });
+        setLayers(updatedLayers);
+        fitViewToLayers(updatedLayers);
 
-      if (bestMatch && bestMatch.hypothesis) {
-        const target = layers.find((l) => l.id === bestMatch.layerBId);
-        if (target) {
-          setActiveProposal({
-            targetLayerId: target.id,
-            referenceLayerId: baseLayer.id,
-            originalTransform: { ...target.transform },
-            hypotheses: [bestMatch.hypothesis],
-            activeIndex: 0,
-          });
-          setProposalDiffActive(false);
-          setSelectedLayerId(target.id);
-          setLayers((prev) =>
-            prev.map((l) =>
-              l.id === target.id
-                ? {
-                    ...l,
-                    visible: true,
-                    opacity: l.opacity > 0.85 ? 0.72 : l.opacity,
-                    transform: bestMatch.hypothesis!.proposedTransform,
-                  }
-                : l
-            )
-          );
-          showToast(
-            `Identificadas ${summaries.filter((s) => s.recommended).length} coincidencias con la base.`,
-            'success'
-          );
-          return;
-        }
+        const avgConf = Math.round(
+          (aligned.reduce((s, a) => s + a.hypothesis.confidence, 0) / aligned.length) * 100
+        );
+        showToast(
+          failedLayerIds.length === 0
+            ? `Todas las fotos (${aligned.length}/${overlays.length}) superpuestas automáticamente (confianza media ${avgConf}%).`
+            : `${aligned.length}/${overlays.length} fotos superpuestas (${failedLayerIds.length} sin coincidencia clara; usa «Puntos guía»).`,
+          failedLayerIds.length === 0 ? 'success' : 'info'
+        );
+      } else {
+        showToast(
+          'No hubo coincidencias automáticas claras; prueba «Puntos guía» (2+ clics) en cada capa.',
+          'warn'
+        );
       }
-
-      showToast(
-        'Análisis completado. No hubo coincidencias automáticas fuertes; usa «Puntos guía» para encaje manual.',
-        'info'
-      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Error en análisis global.', 'warn');
     } finally {
       setBusyStatus(null);
     }
-  }, [baseLayer, layers, showToast]);
+  }, [baseLayer, layers, fitViewToLayers, proposeAlignmentForLayer, showToast]);
 
   const handleAutoAlignSelectedOrAll = useCallback(() => {
     if (!baseLayer || layers.length < 2) return;
-    const selected = layers.find((l) => l.id === selectedLayerId);
-    if (selected && selected.id !== baseLayer.id) {
-      proposeAlignmentForLayer(selected, baseLayer, false);
+    const overlays = layers.filter((l) => l.id !== baseLayer.id);
+    if (overlays.length === 1) {
+      proposeAlignmentForLayer(overlays[0], baseLayer, false);
     } else {
-      const firstOverlay = layers.find((l) => l.id !== baseLayer.id);
-      if (firstOverlay) {
-        proposeAlignmentForLayer(firstOverlay, baseLayer, false);
-      }
+      handleAnalyzeAll();
     }
-  }, [baseLayer, layers, selectedLayerId, proposeAlignmentForLayer]);
+  }, [baseLayer, layers, proposeAlignmentForLayer, handleAnalyzeAll]);
 
   const handleAcceptProposal = useCallback(() => {
     if (!activeProposal) return;

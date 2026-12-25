@@ -248,4 +248,98 @@ describe('Computer Vision Auto-Alignment Engine', () => {
     expect(Math.abs(best.similarity.scale - trueScale)).toBeLessThan(0.04);
     expect(best.inlierIndices.length).toBeGreaterThanOrEqual(10);
   });
+
+  it('aligns nearly 100% overlapping photos (tiny shift + slight tilt + strong exposure shift)', () => {
+    const w = 640;
+    const h = 480;
+    const refRgba = renderSyntheticTerrain(w, h);
+
+    // Almost 100% identical framing: +14px right, -9px up, +1.5 deg tilt, very hazy/dark lighting
+    const trueScale = 1.0;
+    const trueRotDeg = 1.5;
+    const trueRotRad = degToRad(trueRotDeg);
+    const trueTx = 14;
+    const trueTy = -9;
+
+    const targetRgba = warpReferenceToTarget(
+      refRgba,
+      w,
+      h,
+      w,
+      h,
+      trueScale,
+      trueRotRad,
+      trueTx,
+      trueTy,
+      0.55,
+      35,
+      16
+    );
+
+    const refFeat = extractFeatures(refRgba, w, h);
+    const targetFeat = extractFeatures(targetRgba, w, h);
+
+    const { hypotheses } = estimateAlignmentHypotheses(refFeat, targetFeat, 2);
+    expect(hypotheses.length).toBeGreaterThanOrEqual(1);
+
+    const best = hypotheses[0];
+    expect(best.confidence).toBeGreaterThan(0.55);
+    expect(Math.abs(radToDeg(best.similarity.rotation) - trueRotDeg)).toBeLessThan(1.5);
+    expect(Math.abs(best.similarity.scale - trueScale)).toBeLessThan(0.025);
+    expect(Math.abs(best.similarity.tx - trueTx)).toBeLessThan(5.0);
+    expect(Math.abs(best.similarity.ty - trueTy)).toBeLessThan(5.0);
+  });
+
+  it('aligns low-contrast smooth terrain via hybrid phase correlation + gradient NCC', () => {
+    const w = 512;
+    const h = 384;
+    const refRgba = new Uint8ClampedArray(w * h * 4);
+    // Smooth organic hills + soft curved river (very few sharp corners!)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const riverDist = Math.abs(y - (180 + 60 * Math.sin(x * 0.015) + 25 * Math.cos(x * 0.032)));
+        const river = Math.exp(-(riverDist * riverDist) / 260) * 42;
+        const roadDist = Math.abs(x - (240 + 45 * Math.sin(y * 0.018)));
+        const road = Math.exp(-(roadDist * roadDist) / 140) * 32;
+        const base =
+          120 +
+          16 * Math.sin(x * 0.022 + y * 0.017) +
+          12 * Math.cos(y * 0.029 - x * 0.013) -
+          river +
+          road;
+        refRgba[idx] = Math.max(0, Math.min(255, base));
+        refRgba[idx + 1] = Math.max(0, Math.min(255, base));
+        refRgba[idx + 2] = Math.max(0, Math.min(255, base));
+        refRgba[idx + 3] = 255;
+      }
+    }
+
+    const trueTx = 22;
+    const trueTy = 18;
+    const targetRgba = warpReferenceToTarget(
+      refRgba,
+      w,
+      h,
+      w,
+      h,
+      1.0,
+      0,
+      trueTx,
+      trueTy,
+      0.7,
+      20,
+      8
+    );
+
+    const refFeat = extractFeatures(refRgba, w, h);
+    const targetFeat = extractFeatures(targetRgba, w, h);
+    const { hypotheses } = estimateAlignmentHypotheses(refFeat, targetFeat, 2);
+
+    expect(hypotheses.length).toBeGreaterThanOrEqual(1);
+    const best = hypotheses[0];
+    expect(Math.abs(best.similarity.tx - trueTx)).toBeLessThan(6.0);
+    expect(Math.abs(best.similarity.ty - trueTy)).toBeLessThan(6.0);
+    expect(Math.abs(radToDeg(best.similarity.rotation))).toBeLessThan(2.0);
+  });
 });

@@ -5,7 +5,7 @@ import type {
   LayerTransform,
   PhotoPairMatchSummary,
 } from '../types/project';
-import type { WorkerRequest, WorkerResponse } from './worker';
+import type { BatchAlignedEntry, WorkerRequest, WorkerResponse } from './worker';
 
 type ProgressCallback = (message: string, percent: number) => void;
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -120,6 +120,29 @@ class CvEngineClient {
       throw new Error('Respuesta inesperada al alinear imágenes');
     }
     return { hypotheses: res.hypotheses, totalMatches: res.totalMatches };
+  }
+
+  async alignBatch(
+    baseLayerId: string,
+    baseTransform: LayerTransform,
+    targetLayerIds: string[],
+    alreadyAligned?: { layerId: string; transform: LayerTransform }[],
+    onProgress?: ProgressCallback
+  ): Promise<{ aligned: BatchAlignedEntry[]; failedLayerIds: string[] }> {
+    const res = await this.call(
+      {
+        type: 'align-batch',
+        baseLayerId,
+        baseTransform,
+        targetLayerIds,
+        alreadyAligned,
+      },
+      onProgress
+    );
+    if (res.type !== 'align-batch-result') {
+      throw new Error('Respuesta inesperada al alinear el lote de imágenes');
+    }
+    return { aligned: res.aligned, failedLayerIds: res.failedLayerIds };
   }
 
   async analyzeAll(

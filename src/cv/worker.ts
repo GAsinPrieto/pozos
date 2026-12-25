@@ -10,6 +10,12 @@ import type {
   PhotoPairMatchSummary,
 } from '../types/project';
 
+export interface BatchAlignedEntry {
+  layerId: string;
+  referenceLayerId: string;
+  hypothesis: AlignmentHypothesis;
+}
+
 export type WorkerRequest =
   | {
       id: string;
@@ -28,6 +34,14 @@ export type WorkerRequest =
       refLayerId: string;
       refTransform: LayerTransform;
       targetLayerId: string;
+    }
+  | {
+      id: string;
+      type: 'align-batch';
+      baseLayerId: string;
+      baseTransform: LayerTransform;
+      targetLayerIds: string[];
+      alreadyAligned?: { layerId: string; transform: LayerTransform }[];
     }
   | {
       id: string;
@@ -67,6 +81,12 @@ export type WorkerResponse =
       targetLayerId: string;
       hypotheses: AlignmentHypothesis[];
       totalMatches: number;
+    }
+  | {
+      id: string;
+      type: 'align-batch-result';
+      aligned: BatchAlignedEntry[];
+      failedLayerIds: string[];
     }
   | {
       id: string;
@@ -157,6 +177,101 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
+    if (req.type === 'align-batch') {
+      // Multi-photo / chain-aware alignment:
+      // Keeps a pool of already-aligned reference layers (starting with baseLayer + any previously aligned).
+      // For each unaligned photo, tests against the base layer first; if confidence isn't very high,
+      // also tests against the most recently aligned neighbors so progressive chains (A->B->C->D) align too!
+      const alignedTransforms = new Map<string, LayerTransform>();
+      alignedTransforms.set(req.baseLayerId, req.baseTransform);
+      for (const a of req.alreadyAligned ?? []) {
+        alignedTransforms.set(a.layerId, a.transform);
+      }
+
+      const alignedOrder: string[] = [req.baseLayerId];
+      for (const a of req.alreadyAligned ?? []) {
+        if (!alignedOrder.includes(a.layerId)) alignedOrder.push(a.layerId);
+      }
+
+      const targets = req.targetLayerIds.filter((id) => id !== req.baseLayerId);
+      const aligned: BatchAlignedEntry[] = [];
+      const failedLayerIds: string[] = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const targetId = targets[i];
+        const target = featureCache.get(targetId);
+        if (!target) {
+          failedLayerIds.push(targetId);
+          continue;
+        }
+
+        postProgress(
+          req.id,
+          `Superponiendo foto ${i + 1} de ${targets.length}...`,
+          Math.round(((i + 0.25) / Math.max(1, targets.length)) * 95)
+        );
+
+        // Candidate references: base first, then last 2 aligned layers (for sequential chains)
+        const refCandidates: string[] = [req.baseLayerId];
+        for (let r = alignedOrder.length - 1; r >= 0 && refCandidates.length < 3; r--) {
+          const rid = alignedOrder[r];
+          if (!refCandidates.includes(rid)) refCandidates.push(rid);
+        }
+
+        let bestRefId: string | null = null;
+        let bestHyp: AlignmentHypothesis | null = null;
+
+        for (const refId of refCandidates) {
+          const refBundle = featureCache.get(refId);
+          const refTr = alignedTransforms.get(refId);
+          if (!refBundle || !refTr) continue;
+
+          const { hypotheses: rawHyps, totalMatches } = estimateAlignmentHypotheses(
+            refBundle,
+            target,
+            2
+          );
+          const worldHyps = buildWorldAlignmentHypotheses(
+            { width: refBundle.origWidth, height: refBundle.origHeight, transform: refTr },
+            { width: target.origWidth, height: target.origHeight },
+            rawHyps,
+            totalMatches
+          );
+
+          const cand = worldHyps[0];
+          if (cand && (!bestHyp || cand.confidence > bestHyp.confidence)) {
+            bestHyp = cand;
+            bestRefId = refId;
+          }
+
+          // Early exit if base layer already gave a strong lock
+          if (bestHyp && bestHyp.confidence >= 0.72 && bestHyp.overlapNcc >= 0.35) {
+            break;
+          }
+        }
+
+        if (bestRefId && bestHyp && bestHyp.confidence >= 0.28) {
+          alignedTransforms.set(targetId, bestHyp.proposedTransform);
+          alignedOrder.push(targetId);
+          aligned.push({
+            layerId: targetId,
+            referenceLayerId: bestRefId,
+            hypothesis: bestHyp,
+          });
+        } else {
+          failedLayerIds.push(targetId);
+        }
+      }
+
+      self.postMessage({
+        id: req.id,
+        type: 'align-batch-result',
+        aligned,
+        failedLayerIds,
+      } satisfies WorkerResponse);
+      return;
+    }
+
     if (req.type === 'analyze-all') {
       const base = featureCache.get(req.baseLayerId);
       const baseFp = fingerprintCache.get(req.baseLayerId);
@@ -206,7 +321,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
           featureMatches: totalMatches,
           inliers: best?.inliers ?? 0,
           confidence: best?.confidence ?? 0,
-          recommended: Boolean(best && best.inliers >= 6 && best.confidence >= 0.35),
+          recommended: Boolean(best && best.confidence >= 0.30),
           hypothesis: best,
         });
       }

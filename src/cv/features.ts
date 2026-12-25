@@ -2,7 +2,49 @@ import type { FeatureBundle, GrayscaleImage, Keypoint } from './types';
 
 const PYRAMID_SCALES = [1.0, 0.70710678, 0.5, 0.35355339, 0.25];
 const MAX_WORK_DIM = 600;
-const MAX_KEYPOINTS = 560;
+const MAX_KEYPOINTS = 720;
+
+/**
+ * Robust 2%-98% percentile contrast normalization into 0..255 so hazy, dark,
+ * or low-contrast real-world photos yield strong gradients and corners.
+ */
+function normalizeContrast(data: Float32Array): Float32Array {
+  const hist = new Uint32Array(256);
+  const n = data.length;
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Math.min(255, Math.round(data[i])));
+    hist[v]++;
+  }
+  const lowTarget = Math.floor(n * 0.02);
+  const highTarget = Math.floor(n * 0.98);
+  let acc = 0;
+  let lo = 0;
+  let hi = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= lowTarget) {
+      lo = i;
+      break;
+    }
+  }
+  acc = 0;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= highTarget) {
+      hi = i;
+      break;
+    }
+  }
+  const range = hi - lo;
+  if (range < 12) return data;
+  const out = new Float32Array(n);
+  const scale = 255 / range;
+  for (let i = 0; i < n; i++) {
+    const v = (data[i] - lo) * scale;
+    out[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+  }
+  return out;
+}
 
 /**
  * Downsamples an RGBA buffer to grayscale Float32Array (max dimension <= MAX_WORK_DIM).
@@ -228,7 +270,7 @@ function detectCornersAtScale(
       const diff = a - b;
       const disc = Math.sqrt(diff * diff + 4 * c * c);
       const minEig = 0.5 * (a + b - disc);
-      if (minEig > 2.5) {
+      if (minEig > 0.8) {
         response[idx] = minEig;
         if (minEig > maxResp) maxResp = minEig;
       }
@@ -236,7 +278,7 @@ function detectCornersAtScale(
   }
 
   if (maxResp <= 0) return [];
-  const threshold = Math.max(2.5, maxResp * 0.008);
+  const threshold = Math.max(0.8, maxResp * 0.005);
 
   // Local 5x5 Non-Maximum Suppression
   const raw: CandidateCorner[] = [];
@@ -481,10 +523,11 @@ export function extractFeatures(
   fullOrigHeight = rgbaHeight
 ): FeatureBundle {
   const gray = rgbaToWorkingGrayscale(rgba, rgbaWidth, rgbaHeight);
-  const smoothedBase = gaussianBlur(gray.data, gray.width, gray.height);
+  const normalizedGray = normalizeContrast(gray.data);
+  const smoothedBase = gaussianBlur(normalizedGray, gray.width, gray.height);
   const baseGrads = computeGradients(smoothedBase, gray.width, gray.height);
-  const scaleXToFull = fullOrigWidth / rgbaWidth;
-  const scaleYToFull = fullOrigHeight / rgbaHeight;
+  const workToOrigX = fullOrigWidth / gray.width;
+  const workToOrigY = fullOrigHeight / gray.height;
 
   const keypoints: Keypoint[] = [];
   // Budget per pyramid scale (heavier on higher scales, still strong on coarser scales for 2x-4x zoom differences)
@@ -514,8 +557,8 @@ export function extractFeatures(
         keypoints.push({
           x: workX,
           y: workY,
-          origX: (workX / gray.scaleToWork) * scaleXToFull,
-          origY: (workY / gray.scaleToWork) * scaleYToFull,
+          origX: workX * workToOrigX,
+          origY: workY * workToOrigY,
           scale: sc,
           angle,
           response: c.response,
@@ -530,7 +573,7 @@ export function extractFeatures(
     height: gray.height,
     origWidth: fullOrigWidth,
     origHeight: fullOrigHeight,
-    scaleToWork: gray.scaleToWork / scaleXToFull,
+    scaleToWork: gray.width / fullOrigWidth,
     keypoints,
     gradMag: baseGrads.mag,
   };
