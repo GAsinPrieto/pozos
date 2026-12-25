@@ -1,9 +1,15 @@
 import type {
   AlignmentHypothesis,
+  ConfidenceZone,
   ExifMetadata,
   ImageFingerprint,
   LayerTransform,
+  NegativeSample,
   PhotoPairMatchSummary,
+  PozoMarker,
+  WellCandidate,
+  WellHeatmapData,
+  WellSearchConfig,
 } from '../types/project';
 import type { BatchAlignedEntry, WorkerRequest, WorkerResponse } from './worker';
 
@@ -164,6 +170,39 @@ class CvEngineClient {
       throw new Error('Respuesta inesperada al analizar el conjunto de fotos');
     }
     return res.summaries;
+  }
+
+  async findMissingWells(
+    layers: { id: string; name: string; transform: LayerTransform }[],
+    pozos: PozoMarker[],
+    confidenceZones: ConfidenceZone[],
+    negativeSamples: NegativeSample[],
+    config: WellSearchConfig,
+    onProgress?: ProgressCallback
+  ): Promise<{
+    candidates: WellCandidate[];
+    heatmap: WellHeatmapData;
+    analyzedLayerCount: number;
+  }> {
+    const res = await this.call(
+      {
+        type: 'find-missing-wells',
+        layers,
+        pozos,
+        confidenceZones,
+        negativeSamples,
+        config,
+      },
+      onProgress
+    );
+    if (res.type !== 'find-missing-wells-result') {
+      throw new Error('Respuesta inesperada al buscar pozos faltantes');
+    }
+    return {
+      candidates: res.candidates,
+      heatmap: res.heatmap,
+      analyzedLayerCount: res.analyzedLayerCount,
+    };
   }
 
   async removeImage(layerId: string): Promise<void> {

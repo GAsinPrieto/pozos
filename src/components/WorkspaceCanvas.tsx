@@ -10,11 +10,15 @@ import {
 } from 'lucide-react';
 import type {
   ActiveProposal,
+  ConfidenceZone,
+  ConfidenceZoneKind,
   ControlPointPair,
   LayerTransform,
   PhotoLayer,
   PozoMarker,
   ToolMode,
+  WellCandidate,
+  WellHeatmapData,
 } from '../types/project';
 import {
   getLayerWorldCorners,
@@ -43,12 +47,21 @@ interface WorkspaceCanvasProps {
   curtainEnabled: boolean;
   activeProposal: ActiveProposal | null;
   controlPoints: ControlPointPair[];
+  confidenceZones: ConfidenceZone[];
+  drawZoneKind: ConfidenceZoneKind;
+  wellCandidates: WellCandidate[];
+  selectedCandidateId: string | null;
+  wellHeatmap: WellHeatmapData | null;
+  showHeatmap: boolean;
+  heatmapOpacity: number;
   onCameraChange: (next: CameraState) => void;
   onSelectLayer: (id: string | null) => void;
   onUpdateLayerTransform: (layerId: string, transform: LayerTransform) => void;
   onAddPozo: (worldX: number, worldY: number) => void;
   onSelectPozo: (id: string | null) => void;
   onMovePozo: (id: string, worldX: number, worldY: number) => void;
+  onAddConfidenceZone: (x: number, y: number, radius: number, kind: ConfidenceZoneKind) => void;
+  onSelectCandidate: (cand: WellCandidate) => void;
   onAddControlPointClick: (worldPt: Point2D) => void;
   onApplyControlPoints: () => void;
   onClearControlPoints: () => void;
@@ -90,6 +103,10 @@ type DragInteraction =
     }
   | {
       type: 'curtain';
+    }
+  | {
+      type: 'draw-zone';
+      centerWorld: Point2D;
     };
 
 export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
@@ -104,12 +121,21 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   curtainEnabled,
   activeProposal,
   controlPoints,
+  confidenceZones,
+  drawZoneKind,
+  wellCandidates,
+  selectedCandidateId,
+  wellHeatmap,
+  showHeatmap,
+  heatmapOpacity,
   onCameraChange,
   onSelectLayer,
   onUpdateLayerTransform,
   onAddPozo,
   onSelectPozo,
   onMovePozo,
+  onAddConfidenceZone,
+  onSelectCandidate,
   onAddControlPointClick,
   onApplyControlPoints,
   onClearControlPoints,
@@ -129,6 +155,55 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   const [isDragOver, setIsDragOver] = useState(false);
   const [hoverCursor, setHoverCursor] = useState<string>('default');
   const [cursorWorld, setCursorWorld] = useState<Point2D | null>(null);
+  const [zoneDraft, setZoneDraft] = useState<{ x: number; y: number; radius: number } | null>(null);
+  const heatmapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Pre-render heatmap offscreen canvas whenever heatmap data updates (keeps pan/zoom 60fps!)
+  useEffect(() => {
+    if (!wellHeatmap) {
+      heatmapCanvasRef.current = null;
+      return;
+    }
+    const off = document.createElement('canvas');
+    off.width = wellHeatmap.width;
+    off.height = wellHeatmap.height;
+    const octx = off.getContext('2d');
+    if (!octx) return;
+    const img = octx.createImageData(wellHeatmap.width, wellHeatmap.height);
+    const d = img.data;
+    const vals = wellHeatmap.values;
+
+    for (let i = 0; i < vals.length; i++) {
+      const v = vals[i];
+      if (v < 0.22) {
+        d[i * 4 + 3] = 0;
+        continue;
+      }
+      // Smooth thermal palette: cyan (0.22) -> amber (0.62) -> bright fuchsia/rose (0.95)
+      const t = Math.min(1, (v - 0.22) / 0.72);
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      if (t < 0.5) {
+        const u = t * 2;
+        r = Math.round(34 + u * (245 - 34));
+        g = Math.round(211 + u * (158 - 211));
+        b = Math.round(238 + u * (11 - 238));
+      } else {
+        const u = (t - 0.5) * 2;
+        r = Math.round(245 + u * (232 - 245));
+        g = Math.round(158 + u * (45 - 158));
+        b = Math.round(11 + u * (249 - 11));
+      }
+      d[i * 4] = r;
+      d[i * 4 + 1] = g;
+      d[i * 4 + 2] = b;
+      d[i * 4 + 3] = Math.round(Math.pow(t, 0.85) * 235);
+    }
+
+    octx.putImageData(img, 0, 0);
+    heatmapCanvasRef.current = off;
+  }, [wellHeatmap]);
 
   const dragRef = useRef<DragInteraction | null>(null);
   const activePointersRef = useRef<Map<number, Point2D>>(new Map());
@@ -265,6 +340,82 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
         isProposalTarget && proposalDiffActive ? 'difference' : layer.blendMode;
 
       ctx.drawImage(bmp, -layer.width / 2, -layer.height / 2);
+      ctx.restore();
+    }
+
+    // 2.5. Draw Well Probability Heatmap overlay (if enabled)
+    if (showHeatmap && wellHeatmap && heatmapCanvasRef.current) {
+      ctx.save();
+      ctx.translate(size.width / 2, size.height / 2);
+      ctx.scale(camera.zoom, camera.zoom);
+      ctx.translate(-camera.x, -camera.y);
+      ctx.globalAlpha = heatmapOpacity;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        heatmapCanvasRef.current,
+        wellHeatmap.minX,
+        wellHeatmap.minY,
+        wellHeatmap.maxX - wellHeatmap.minX,
+        wellHeatmap.maxY - wellHeatmap.minY
+      );
+      ctx.restore();
+    }
+
+    // 2.6. Draw Confidence & Exclusion Zones (plus live drag-to-draw draft)
+    const zonesToDraw: (ConfidenceZone | { id: string; name: string; kind: ConfidenceZoneKind; x: number; y: number; radius: number; weight: number })[] = [
+      ...confidenceZones,
+      ...(zoneDraft
+        ? [
+            {
+              id: 'draft',
+              name: drawZoneKind === 'priority' ? 'Nueva zona confianza' : 'Nueva zona exclusión',
+              kind: drawZoneKind,
+              x: zoneDraft.x,
+              y: zoneDraft.y,
+              radius: zoneDraft.radius,
+              weight: 1.5,
+            },
+          ]
+        : []),
+    ];
+
+    if (zonesToDraw.length > 0) {
+      ctx.save();
+      for (const z of zonesToDraw) {
+        const sc = worldToScreen(z.x, z.y);
+        const rScreen = z.radius * camera.zoom;
+        const isPriority = z.kind === 'priority';
+
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, Math.max(8, rScreen), 0, Math.PI * 2);
+        ctx.fillStyle = isPriority
+          ? 'rgba(16, 185, 129, 0.11)'
+          : 'rgba(244, 63, 94, 0.13)';
+        ctx.fill();
+        ctx.strokeStyle = isPriority ? '#34d399' : '#fb7185';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 5]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Zone title badge at top of circle
+        ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+        const label = z.name;
+        const lw = ctx.measureText(label).width;
+        const lx = sc.x - lw / 2 - 7;
+        const ly = sc.y - Math.max(8, rScreen) - 24;
+        ctx.fillStyle = 'rgba(11, 17, 23, 0.88)';
+        ctx.beginPath();
+        ctx.roundRect(lx, ly, lw + 14, 20, 6);
+        ctx.fill();
+        ctx.strokeStyle = isPriority ? 'rgba(52, 211, 153, 0.65)' : 'rgba(251, 113, 133, 0.65)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = isPriority ? '#a7f3d0' : '#fecdd3';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, lx + 7, ly + 10.5);
+      }
       ctx.restore();
     }
 
@@ -420,6 +571,56 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       ctx.restore();
     }
 
+    // 6.5. Draw Proposed Missing Well Candidates (?1, ?2, ...)
+    if (wellCandidates.length > 0) {
+      for (const cand of wellCandidates) {
+        const sp = worldToScreen(cand.x, cand.y);
+        if (sp.x < -70 || sp.x > size.width + 70 || sp.y < -70 || sp.y > size.height + 70) {
+          continue;
+        }
+        const isSel = cand.id === selectedCandidateId;
+        const pct = Math.round(cand.probability * 100);
+        const accent = cand.inConfidenceZone ? '#e879f9' : '#38bdf8';
+
+        ctx.save();
+        ctx.translate(sp.x, sp.y);
+
+        // Outer dashed discovery halo
+        ctx.beginPath();
+        ctx.arc(0, 0, isSel ? 21 : 16, 0, Math.PI * 2);
+        ctx.fillStyle = isSel ? 'rgba(232, 121, 249, 0.22)' : 'rgba(232, 121, 249, 0.12)';
+        ctx.fill();
+        ctx.strokeStyle = isSel ? '#ffffff' : accent;
+        ctx.lineWidth = isSel ? 2.4 : 1.8;
+        ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Center diamond / question dot
+        ctx.beginPath();
+        ctx.arc(0, 0, 5, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
+        ctx.fill();
+
+        // Candidate label pill (?1 · 87%)
+        ctx.font = '700 11px system-ui, -apple-system, sans-serif';
+        const label = `?${cand.rank} · ${pct}%`;
+        const lw = ctx.measureText(label).width;
+        ctx.fillStyle = isSel ? 'rgba(88, 28, 135, 0.96)' : 'rgba(15, 23, 42, 0.90)';
+        ctx.beginPath();
+        ctx.roundRect(14, -22, lw + 12, 20, 6);
+        ctx.fill();
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.fillStyle = '#fae8ff';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, 20, -11.5);
+
+        ctx.restore();
+      }
+    }
+
     // 7. Draw Pozo markers (world-anchored, zoom-invariant screen size)
     if (showPozos) {
       for (const pozo of pozos) {
@@ -511,6 +712,14 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     activeProposal,
     proposalDiffActive,
     controlPoints,
+    confidenceZones,
+    zoneDraft,
+    drawZoneKind,
+    wellCandidates,
+    selectedCandidateId,
+    wellHeatmap,
+    showHeatmap,
+    heatmapOpacity,
     worldToScreen,
     getGizmoHandles,
   ]);
@@ -552,6 +761,16 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     return null;
   };
 
+  const hitTestCandidate = (sx: number, sy: number): WellCandidate | null => {
+    for (let i = wellCandidates.length - 1; i >= 0; i--) {
+      const sp = worldToScreen(wellCandidates[i].x, wellCandidates[i].y);
+      if (Math.hypot(sp.x - sx, sp.y - sy) <= 20) {
+        return wellCandidates[i];
+      }
+    }
+    return null;
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -580,6 +799,13 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     // Curtain divider drag
     if (curtainEnabled && Math.abs(sx - curtainRatio * size.width) <= 18) {
       dragRef.current = { type: 'curtain' };
+      return;
+    }
+
+    // Confidence zone drawing mode: click center & drag outward to set radius
+    if (toolMode === 'confidence-zone') {
+      dragRef.current = { type: 'draw-zone', centerWorld: worldPt };
+      setZoneDraft({ x: worldPt.x, y: worldPt.y, radius: 40 / camera.zoom });
       return;
     }
 
@@ -636,7 +862,13 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
         }
       }
 
-      // Check pozo hit (lets user inspect pozos quickly even in transform mode)
+      // Check pozo or candidate hit
+      const hitCand = hitTestCandidate(sx, sy);
+      if (hitCand) {
+        onSelectCandidate(hitCand);
+        return;
+      }
+
       const hitPozo = hitTestPozo(sx, sy);
       if (hitPozo) {
         onSelectPozo(hitPozo.id);
@@ -662,6 +894,11 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
     }
 
     // Pan mode (or clicked empty background)
+    const hitCandPan = hitTestCandidate(sx, sy);
+    if (hitCandPan && toolMode === 'pan') {
+      onSelectCandidate(hitCandPan);
+      return;
+    }
     const hitPozo = hitTestPozo(sx, sy);
     if (hitPozo && toolMode === 'pan') {
       onSelectPozo(hitPozo.id);
@@ -700,7 +937,7 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
       // Hover cursor feedback
       if (curtainEnabled && Math.abs(sx - curtainRatio * size.width) <= 16) {
         setHoverCursor('ew-resize');
-      } else if (toolMode === 'pozo' || toolMode === 'control-points') {
+      } else if (toolMode === 'pozo' || toolMode === 'control-points' || toolMode === 'confidence-zone') {
         setHoverCursor('crosshair');
       } else if (toolMode === 'pan') {
         setHoverCursor('grab');
@@ -723,6 +960,15 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
 
     if (drag.type === 'curtain') {
       setCurtainRatio(Math.max(0.04, Math.min(0.96, sx / size.width)));
+      return;
+    }
+
+    if (drag.type === 'draw-zone') {
+      const r = Math.max(
+        25,
+        Math.hypot(worldPt.x - drag.centerWorld.x, worldPt.y - drag.centerWorld.y)
+      );
+      setZoneDraft({ x: drag.centerWorld.x, y: drag.centerWorld.y, radius: r });
       return;
     }
 
@@ -769,6 +1015,10 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragRef.current?.type === 'draw-zone' && zoneDraft) {
+      onAddConfidenceZone(zoneDraft.x, zoneDraft.y, Math.max(35, zoneDraft.radius), drawZoneKind);
+      setZoneDraft(null);
+    }
     activePointersRef.current.delete(e.pointerId);
     if (activePointersRef.current.size < 2) {
       pinchStartRef.current = null;
@@ -853,10 +1103,18 @@ export const WorkspaceCanvas: React.FC<WorkspaceCanvasProps> = ({
         </div>
       )}
 
-      {/* Contextual Mode Helper Banner (Pozo mode or Control Points mode) */}
+      {/* Contextual Mode Helper Banner (Pozo mode, Zone mode, or Control Points mode) */}
       {layers.length > 0 && toolMode === 'pozo' && !activeProposal && (
         <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded-full border border-amber-500/40 bg-slate-900/90 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-lg backdrop-blur-md">
           Haz clic en cualquier punto del mapa para marcar un pozo · Arrastra un pozo para moverlo
+        </div>
+      )}
+
+      {layers.length > 0 && toolMode === 'confidence-zone' && !activeProposal && (
+        <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded-full border border-emerald-500/45 bg-slate-900/90 px-4 py-1.5 text-xs font-medium text-emerald-200 shadow-lg backdrop-blur-md">
+          {drawZoneKind === 'priority'
+            ? 'Haz clic en el centro y arrastra para trazar una zona de confianza prioritaria'
+            : 'Haz clic y arrastra para trazar una zona a excluir de la búsqueda'}
         </div>
       )}
 

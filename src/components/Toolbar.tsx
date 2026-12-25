@@ -12,8 +12,10 @@ import {
   Maximize2,
   Move,
   Pin,
+  Radar,
   Sparkles,
   SplitSquareHorizontal,
+  Target,
   WifiOff,
   ZoomIn,
   ZoomOut,
@@ -34,6 +36,8 @@ interface ToolbarProps {
   canAutoAlign: boolean;
   isBusy: boolean;
   onAutoAlignAll: () => void;
+  onOpenWellFinder: () => void;
+  candidateCount: number;
   onExportPng: () => void;
   onExportCsv: () => void;
   onExportGeoJson: () => void;
@@ -62,6 +66,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   canAutoAlign,
   isBusy,
   onAutoAlignAll,
+  onOpenWellFinder,
+  candidateCount,
   onExportPng,
   onExportCsv,
   onExportGeoJson,
@@ -106,6 +112,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       icon: <Pin className="h-4 w-4" />,
       hint: 'Alinear manualmente con 2+ puntos coincidentes (C)',
     },
+    {
+      id: 'confidence-zone',
+      label: 'Zona confianza',
+      short: 'Zona',
+      icon: <Target className="h-4 w-4" />,
+      hint: 'Dibujar una zona prioritaria de búsqueda de pozos (Z)',
+    },
   ];
 
   return (
@@ -141,7 +154,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 active
                   ? t.id === 'pozo'
                     ? 'bg-amber-500 text-slate-950 shadow-sm'
-                    : 'bg-cyan-500 text-slate-950 shadow-sm'
+                    : t.id === 'confidence-zone'
+                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                      : 'bg-cyan-500 text-slate-950 shadow-sm'
                   : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
               }`}
             >
@@ -163,7 +178,23 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           className="flex items-center gap-1.5 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Sparkles className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Proponer superposición</span>
+          <span className="hidden sm:inline">Superponer</span>
+        </button>
+
+        {/* Missing Well Finder CTA */}
+        <button
+          onClick={onOpenWellFinder}
+          disabled={layerCount === 0 || isBusy}
+          title="Buscar pozo faltante con mapa de probabilidad y zonas de confianza"
+          className="flex items-center gap-1.5 rounded-xl bg-fuchsia-500/15 px-3 py-1.5 text-xs font-semibold text-fuchsia-300 ring-1 ring-fuchsia-500/40 transition hover:bg-fuchsia-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Radar className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Buscar pozo</span>
+          {candidateCount > 0 && (
+            <span className="rounded-full bg-fuchsia-500 px-1.5 text-[10px] font-bold text-slate-950">
+              {candidateCount}
+            </span>
+          )}
         </button>
 
         {/* Split Curtain Compare */}

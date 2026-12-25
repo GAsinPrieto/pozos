@@ -75,7 +75,77 @@ export interface PozoMarker {
   updatedAt: number;
 }
 
-export type ToolMode = 'pan' | 'transform' | 'pozo' | 'control-points';
+export type ToolMode = 'pan' | 'transform' | 'pozo' | 'control-points' | 'confidence-zone';
+
+export type ConfidenceZoneKind = 'priority' | 'exclusion';
+
+export interface ConfidenceZone {
+  id: string;
+  name: string;
+  kind: ConfidenceZoneKind;
+  /** World X center */
+  x: number;
+  /** World Y center */
+  y: number;
+  /** World radius */
+  radius: number;
+  /** Relative priority strength (e.g. 1.0 medium, 1.5 high) */
+  weight: number;
+}
+
+export interface WellSearchConfig {
+  /** Weight for visual similarity to already-marked pozos (0..1) */
+  exemplarWeight: number;
+  /** Weight for circular / brocal ring structure detection (0..1) */
+  circularityWeight: number;
+  /** Weight for geometric alignment & spacing relative to known pozos (0..1) */
+  geometryWeight: number;
+  /** Weight for multi-layer temporal / vegetation moisture anomaly (0..1) */
+  anomalyWeight: number;
+  /** Expected well radius in base-world units (px) */
+  expectedRadius: number;
+  /** Maximum number of candidates to propose */
+  maxCandidates: number;
+}
+
+export interface WellCandidateScores {
+  exemplar: number;
+  circularity: number;
+  geometry: number;
+  anomaly: number;
+  zonePrior: number;
+}
+
+export interface WellCandidate {
+  id: string;
+  rank: number;
+  x: number;
+  y: number;
+  /** Combined probability score 0..1 */
+  probability: number;
+  inConfidenceZone: boolean;
+  zoneName?: string;
+  bestLayerId: string;
+  bestLayerName: string;
+  scores: WellCandidateScores;
+  reasons: string[];
+}
+
+export interface WellHeatmapData {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+  values: Float32Array;
+}
+
+export interface NegativeSample {
+  id: string;
+  x: number;
+  y: number;
+}
 
 export interface ControlPointPair {
   id: string;
@@ -136,5 +206,6 @@ export interface ProjectState {
   name: string;
   layers: PhotoLayer[];
   pozos: PozoMarker[];
+  confidenceZones?: ConfidenceZone[];
   updatedAt: number;
 }

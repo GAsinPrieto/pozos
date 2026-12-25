@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, MapPin, Radar } from 'lucide-react';
 import { LayerPanel } from './components/LayerPanel';
 import { PozoPanel } from './components/PozoPanel';
 import { Toolbar } from './components/Toolbar';
+import { WellFinderPanel } from './components/WellFinderPanel';
 import { WorkspaceCanvas, type CameraState } from './components/WorkspaceCanvas';
 import { cvClient } from './cv/client';
 import { generateDemoPhotoFiles } from './cv/demoGenerator';
+import { DEFAULT_WELL_SEARCH_CONFIG } from './cv/wellFinder';
 import { usePwaInstall } from './hooks/usePwaInstall';
 import {
   DEFAULT_PROJECT_ID,
@@ -18,13 +20,19 @@ import {
 import type {
   ActiveProposal,
   BlendMode,
+  ConfidenceZone,
+  ConfidenceZoneKind,
   ControlPointPair,
   LayerTransform,
+  NegativeSample,
   PhotoLayer,
   PhotoPairMatchSummary,
   PozoMarker,
   ProjectState,
   ToolMode,
+  WellCandidate,
+  WellHeatmapData,
+  WellSearchConfig,
 } from './types/project';
 import {
   exportCompositePng,
@@ -66,6 +74,20 @@ export default function App() {
   const [activeProposal, setActiveProposal] = useState<ActiveProposal | null>(null);
   const [proposalDiffActive, setProposalDiffActive] = useState(false);
   const [controlPoints, setControlPoints] = useState<ControlPointPair[]>([]);
+
+  // Missing Well Finder state
+  const [rightTab, setRightTab] = useState<'pozos' | 'finder'>('pozos');
+  const [confidenceZones, setConfidenceZones] = useState<ConfidenceZone[]>([]);
+  const [drawZoneKind, setDrawZoneKind] = useState<ConfidenceZoneKind>('priority');
+  const [wellSearchConfig, setWellSearchConfig] = useState<WellSearchConfig>(
+    DEFAULT_WELL_SEARCH_CONFIG
+  );
+  const [wellCandidates, setWellCandidates] = useState<WellCandidate[]>([]);
+  const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
+  const [wellHeatmap, setWellHeatmap] = useState<WellHeatmapData | null>(null);
+  const [showHeatmap, setShowHeatmap] = useState(true);
+  const [heatmapOpacity, setHeatmapOpacity] = useState(0.5);
+  const [negativeSamples, setNegativeSamples] = useState<NegativeSample[]>([]);
 
   const [busyStatus, setBusyStatus] = useState<{ message: string; percent: number } | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'success' | 'warn' } | null>(
@@ -156,6 +178,7 @@ export default function App() {
         setProjectName(saved.name || 'Proyecto Pozos');
         setLayers(validLayers);
         setPozos(saved.pozos || []);
+        setConfidenceZones(saved.confidenceZones || []);
         setBitmaps(loadedBitmaps);
         setThumbnails(loadedThumbs);
         if (validLayers.length > 0) {
@@ -183,12 +206,13 @@ export default function App() {
         name: projectName,
         layers,
         pozos,
+        confidenceZones,
         updatedAt: Date.now(),
       };
       saveProjectState(state).catch((err) => console.error('Error guardando proyecto:', err));
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [hydrated, projectName, layers, pozos]);
+  }, [hydrated, projectName, layers, pozos, confidenceZones]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -200,7 +224,11 @@ export default function App() {
       else if (e.key === 't' || e.key === 'T') setToolMode('transform');
       else if (e.key === 'p' || e.key === 'P') setToolMode('pozo');
       else if (e.key === 'c' || e.key === 'C') setToolMode('control-points');
-      else if (e.key === 'Escape') {
+      else if (e.key === 'z' || e.key === 'Z') {
+        setDrawZoneKind('priority');
+        setToolMode('confidence-zone');
+        setRightTab('finder');
+      } else if (e.key === 'Escape') {
         if (activeProposal) {
           setLayers((prev) =>
             prev.map((l) =>
@@ -723,6 +751,137 @@ export default function App() {
     setMobilePanel('canvas');
   }, []);
 
+  // Missing Well Finder handlers
+  const handleAddConfidenceZone = useCallback(
+    (x: number, y: number, radius: number, kind: ConfidenceZoneKind) => {
+      const sameKindCount = confidenceZones.filter((z) => z.kind === kind).length + 1;
+      const newZone: ConfidenceZone = {
+        id: makeId('zone'),
+        name: kind === 'priority' ? `Zona ${sameKindCount}` : `Exclusión ${sameKindCount}`,
+        kind,
+        x,
+        y,
+        radius,
+        weight: kind === 'priority' ? 1.55 : 1.0,
+      };
+      setConfidenceZones((prev) => [...prev, newZone]);
+      setToolMode('transform');
+      setRightTab('finder');
+      showToast(
+        `${newZone.name} creada. Pulsa «Buscar pozo faltante» para priorizar esta área.`,
+        'success'
+      );
+    },
+    [confidenceZones, showToast]
+  );
+
+  const handleRunWellSearch = useCallback(
+    async (overrideNegatives?: NegativeSample[], overridePozos?: PozoMarker[]) => {
+      const visibleLayers = layers.filter((l) => l.visible);
+      if (visibleLayers.length === 0) {
+        showToast('Activa al menos una foto visible para analizar.', 'warn');
+        return;
+      }
+      setRightTab('finder');
+      setBusyStatus({ message: 'Escaneando capas en busca de posibles pozos...', percent: 20 });
+      try {
+        const res = await cvClient.findMissingWells(
+          visibleLayers.map((l) => ({ id: l.id, name: l.name, transform: l.transform })),
+          overridePozos ?? pozos,
+          confidenceZones,
+          overrideNegatives ?? negativeSamples,
+          wellSearchConfig,
+          (message, percent) => setBusyStatus({ message, percent })
+        );
+        setWellCandidates(res.candidates);
+        setWellHeatmap(res.heatmap);
+        setShowHeatmap(true);
+        setSelectedCandidateId(res.candidates[0]?.id ?? null);
+
+        if (res.candidates.length > 0) {
+          const top = res.candidates[0];
+          const outsideCount = res.candidates.filter((c) => !c.inConfidenceZone).length;
+          const hasZones = confidenceZones.some((z) => z.kind === 'priority');
+          showToast(
+            hasZones && outsideCount > 0
+              ? `Encontrados ${res.candidates.length} candidatos (máx. ${Math.round(top.probability * 100)}%, incluyendo ${outsideCount} hallazgos alternativos fuera de zona).`
+              : `Encontrados ${res.candidates.length} posibles pozos (mejor probabilidad: ${Math.round(top.probability * 100)}%).`,
+            'success'
+          );
+        } else {
+          showToast(
+            'No se encontraron candidatos claros. Prueba ajustar el radio estimado del pozo o los pesos.',
+            'info'
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Error buscando pozos faltantes.', 'warn');
+      } finally {
+        setBusyStatus(null);
+      }
+    },
+    [layers, pozos, confidenceZones, negativeSamples, wellSearchConfig, showToast]
+  );
+
+  const handlePromoteCandidate = useCallback(
+    (cand: WellCandidate) => {
+      const nextNum = pozos.length + 1;
+      const code = `P-${String(nextNum).padStart(2, '0')}`;
+      const newPozo: PozoMarker = {
+        id: makeId('pozo'),
+        code,
+        name: `Pozo ${nextNum} (indicio)`,
+        x: cand.x,
+        y: cand.y,
+        status: 'posible',
+        notes: `Propuesto automáticamente (${Math.round(cand.probability * 100)}%). ${cand.reasons.join('. ')}.`,
+        sourceLayerId: cand.bestLayerId,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      const nextPozos = [...pozos, newPozo];
+      setPozos(nextPozos);
+      setSelectedPozoId(newPozo.id);
+      setWellCandidates((prev) => prev.filter((c) => c.id !== cand.id));
+      showToast(`${code} añadido como Indicio / Posible.`, 'success');
+    },
+    [pozos, showToast]
+  );
+
+  const handleDismissCandidate = useCallback(
+    (cand: WellCandidate) => {
+      const nextNegs = [...negativeSamples, { id: makeId('neg'), x: cand.x, y: cand.y }];
+      setNegativeSamples(nextNegs);
+      setWellCandidates((prev) => prev.filter((c) => c.id !== cand.id));
+      if (selectedCandidateId === cand.id) setSelectedCandidateId(null);
+      showToast(
+        'Candidato descartado. Al recalcular, el motor evitará zonas visualmente similares.',
+        'info'
+      );
+    },
+    [negativeSamples, selectedCandidateId, showToast]
+  );
+
+  const handleHighlightLayer = useCallback(
+    (layerId: string, x: number, y: number) => {
+      setSelectedLayerId(layerId);
+      setLayers((prev) => {
+        const idx = prev.findIndex((l) => l.id === layerId);
+        if (idx < 0) return prev;
+        const copy = prev.map((l) =>
+          l.id === layerId ? { ...l, visible: true, opacity: Math.max(0.85, l.opacity) } : l
+        );
+        // Move highlighted layer to top so user sees the structure clearly
+        const [item] = copy.splice(idx, 1);
+        copy.push(item);
+        return copy;
+      });
+      setCamera((prev) => ({ x, y, zoom: Math.max(prev.zoom, 1.25) }));
+      setMobilePanel('canvas');
+    },
+    []
+  );
+
   // Layer actions
   const handleDeleteLayer = useCallback(
     async (id: string) => {
@@ -803,6 +962,7 @@ export default function App() {
         setProjectName(project.name || 'Proyecto Pozos');
         setLayers(validLayers);
         setPozos(project.pozos || []);
+        setConfidenceZones(project.confidenceZones || []);
         setBitmaps(loadedBitmaps);
         setThumbnails(loadedThumbs);
         setActiveProposal(null);
@@ -854,6 +1014,14 @@ export default function App() {
         canAutoAlign={layers.length >= 2}
         isBusy={Boolean(busyStatus)}
         onAutoAlignAll={handleAutoAlignSelectedOrAll}
+        onOpenWellFinder={() => {
+          setRightTab('finder');
+          setMobilePanel('pozos');
+          if (wellCandidates.length === 0 && layers.length > 0) {
+            handleRunWellSearch();
+          }
+        }}
+        candidateCount={wellCandidates.length}
         onExportPng={async () => {
           try {
             await exportCompositePng(layers, bitmaps, pozos);
@@ -874,7 +1042,14 @@ export default function App() {
           setBusyStatus({ message: 'Empaquetando proyecto portable...', percent: 50 });
           try {
             await exportFullProjectBundle(
-              { id: DEFAULT_PROJECT_ID, name: projectName, layers, pozos, updatedAt: Date.now() },
+              {
+                id: DEFAULT_PROJECT_ID,
+                name: projectName,
+                layers,
+                pozos,
+                confidenceZones,
+                updatedAt: Date.now(),
+              },
               loadImageBlob
             );
             showToast('Proyecto .pozos.json guardado.', 'success');
@@ -985,6 +1160,13 @@ export default function App() {
             curtainEnabled={curtainEnabled}
             activeProposal={activeProposal}
             controlPoints={controlPoints}
+            confidenceZones={confidenceZones}
+            drawZoneKind={drawZoneKind}
+            wellCandidates={wellCandidates}
+            selectedCandidateId={selectedCandidateId}
+            wellHeatmap={wellHeatmap}
+            showHeatmap={showHeatmap}
+            heatmapOpacity={heatmapOpacity}
             onCameraChange={setCamera}
             onSelectLayer={setSelectedLayerId}
             onUpdateLayerTransform={(id, transform) =>
@@ -993,6 +1175,11 @@ export default function App() {
             onAddPozo={handleAddPozo}
             onSelectPozo={setSelectedPozoId}
             onMovePozo={handleMovePozo}
+            onAddConfidenceZone={handleAddConfidenceZone}
+            onSelectCandidate={(cand) => {
+              setSelectedCandidateId(cand.id);
+              setRightTab('finder');
+            }}
             onAddControlPointClick={handleAddControlPointClick}
             onApplyControlPoints={handleApplyControlPoints}
             onClearControlPoints={() => setControlPoints([])}
@@ -1007,26 +1194,116 @@ export default function App() {
           />
         </div>
 
-        {/* Right Sidebar: Pozos */}
+        {/* Right Sidebar: Pozos & Missing Well Finder Tabs */}
         <div
           className={`${
             mobilePanel === 'pozos' ? 'flex w-full' : 'hidden md:flex'
           } h-full shrink-0`}
         >
-          <PozoPanel
-            pozos={pozos}
-            selectedPozoId={selectedPozoId}
-            baseLayer={baseLayer}
-            isPozoMode={toolMode === 'pozo'}
-            onEnablePozoMode={() => {
-              setToolMode((m) => (m === 'pozo' ? 'transform' : 'pozo'));
-              setMobilePanel('canvas');
-            }}
-            onSelectPozo={setSelectedPozoId}
-            onFocusPozo={handleFocusPozo}
-            onUpdatePozo={handleUpdatePozo}
-            onDeletePozo={handleDeletePozo}
-          />
+          <aside className="flex h-full w-full flex-col border-l border-slate-800 bg-[#0e1520] md:w-80">
+            <div className="grid grid-cols-2 border-b border-slate-800 bg-slate-950/60 p-1.5">
+              <button
+                onClick={() => setRightTab('pozos')}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition ${
+                  rightTab === 'pozos'
+                    ? 'bg-slate-800 text-amber-300 shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                Pozos ({pozos.length})
+              </button>
+              <button
+                onClick={() => setRightTab('finder')}
+                className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition ${
+                  rightTab === 'finder'
+                    ? 'bg-slate-800 text-fuchsia-300 shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Radar className="h-3.5 w-3.5" />
+                Buscar pozo
+                {wellCandidates.length > 0 && (
+                  <span className="rounded-full bg-fuchsia-500/25 px-1.5 text-[10px] text-fuchsia-200">
+                    {wellCandidates.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {rightTab === 'pozos' ? (
+              <PozoPanel
+                pozos={pozos}
+                selectedPozoId={selectedPozoId}
+                baseLayer={baseLayer}
+                isPozoMode={toolMode === 'pozo'}
+                onEnablePozoMode={() => {
+                  setToolMode((m) => (m === 'pozo' ? 'transform' : 'pozo'));
+                  setMobilePanel('canvas');
+                }}
+                onSelectPozo={setSelectedPozoId}
+                onFocusPozo={handleFocusPozo}
+                onUpdatePozo={handleUpdatePozo}
+                onDeletePozo={handleDeletePozo}
+              />
+            ) : (
+              <WellFinderPanel
+                layerCount={layers.length}
+                pozoCount={pozos.length}
+                confidenceZones={confidenceZones}
+                candidates={wellCandidates}
+                selectedCandidateId={selectedCandidateId}
+                negativeSamples={negativeSamples}
+                config={wellSearchConfig}
+                showHeatmap={showHeatmap}
+                heatmapOpacity={heatmapOpacity}
+                isDrawingZone={toolMode === 'confidence-zone'}
+                drawZoneKind={drawZoneKind}
+                isBusy={Boolean(busyStatus)}
+                onStartDrawZone={(kind) => {
+                  setDrawZoneKind(kind);
+                  setToolMode((m) =>
+                    m === 'confidence-zone' && drawZoneKind === kind
+                      ? 'transform'
+                      : 'confidence-zone'
+                  );
+                  setMobilePanel('canvas');
+                }}
+                onUpdateZone={(id, patch) =>
+                  setConfidenceZones((prev) =>
+                    prev.map((z) => (z.id === id ? { ...z, ...patch } : z))
+                  )
+                }
+                onDeleteZone={(id) =>
+                  setConfidenceZones((prev) => prev.filter((z) => z.id !== id))
+                }
+                onFocusPoint={(x, y) => {
+                  setCamera((prev) => ({ x, y, zoom: Math.max(prev.zoom, 1.15) }));
+                  setMobilePanel('canvas');
+                }}
+                onConfigChange={setWellSearchConfig}
+                onToggleHeatmap={() => setShowHeatmap((v) => !v)}
+                onHeatmapOpacityChange={setHeatmapOpacity}
+                onRunSearch={() => handleRunWellSearch()}
+                onSelectCandidate={(cand) => {
+                  setSelectedCandidateId(cand.id);
+                  setCamera((prev) => ({
+                    x: cand.x,
+                    y: cand.y,
+                    zoom: Math.max(prev.zoom, 1.15),
+                  }));
+                  setMobilePanel('canvas');
+                }}
+                onPromoteCandidate={handlePromoteCandidate}
+                onDismissCandidate={handleDismissCandidate}
+                onHighlightLayer={handleHighlightLayer}
+                onClearNegatives={() => {
+                  setNegativeSamples([]);
+                  showToast('Descartes limpiados.', 'info');
+                }}
+              />
+            )}
+          </aside>
         </div>
 
         {/* CV Engine Busy Progress Overlay */}

@@ -52,7 +52,7 @@ export const PozoPanel: React.FC<PozoPanelProps> = ({
       : null;
 
   return (
-    <aside className="flex h-full w-full flex-col border-l border-slate-800 bg-[#0e1520] md:w-80">
+    <div className="flex flex-1 flex-col overflow-hidden">
       {/* Header */}
       <div className="border-b border-slate-800 p-3">
         <div className="mb-2.5 flex items-center justify-between">
@@ -280,6 +280,6 @@ export const PozoPanel: React.FC<PozoPanelProps> = ({
           </div>
         </div>
       )}
-    </aside>
+    </div>
   );
 };

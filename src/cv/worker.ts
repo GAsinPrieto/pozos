@@ -2,12 +2,19 @@ import { extractFeatures } from './features';
 import { compareFingerprints, computeImageFingerprint } from './fingerprint';
 import { buildWorldAlignmentHypotheses, estimateAlignmentHypotheses } from './matcher';
 import type { FeatureBundle } from './types';
+import { findMissingWellCandidates, type LayerRgbSampleSource } from './wellFinder';
 import type {
   AlignmentHypothesis,
+  ConfidenceZone,
   ExifMetadata,
   ImageFingerprint,
   LayerTransform,
+  NegativeSample,
   PhotoPairMatchSummary,
+  PozoMarker,
+  WellCandidate,
+  WellHeatmapData,
+  WellSearchConfig,
 } from '../types/project';
 
 export interface BatchAlignedEntry {
@@ -49,6 +56,15 @@ export type WorkerRequest =
       baseLayerId: string;
       baseTransform: LayerTransform;
       layerIds: string[];
+    }
+  | {
+      id: string;
+      type: 'find-missing-wells';
+      layers: { id: string; name: string; transform: LayerTransform }[];
+      pozos: PozoMarker[];
+      confidenceZones: ConfidenceZone[];
+      negativeSamples: NegativeSample[];
+      config: WellSearchConfig;
     }
   | {
       id: string;
@@ -95,6 +111,13 @@ export type WorkerResponse =
     }
   | {
       id: string;
+      type: 'find-missing-wells-result';
+      candidates: WellCandidate[];
+      heatmap: WellHeatmapData;
+      analyzedLayerCount: number;
+    }
+  | {
+      id: string;
       type: 'ok';
     }
   | {
@@ -103,8 +126,17 @@ export type WorkerResponse =
       error: string;
     };
 
+interface CachedRgba {
+  rgba: Uint8ClampedArray;
+  rgbaWidth: number;
+  rgbaHeight: number;
+  origWidth: number;
+  origHeight: number;
+}
+
 const featureCache = new Map<string, FeatureBundle>();
 const fingerprintCache = new Map<string, ImageFingerprint>();
+const rgbaCache = new Map<string, CachedRgba>();
 
 function postProgress(id: string, message: string, percent: number) {
   self.postMessage({ id, type: 'progress', message, percent } satisfies WorkerResponse);
@@ -115,6 +147,13 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   try {
     if (req.type === 'register-image') {
       postProgress(req.id, 'Analizando rasgos visuales y puntos clave...', 25);
+      rgbaCache.set(req.layerId, {
+        rgba: req.rgba,
+        rgbaWidth: req.width,
+        rgbaHeight: req.height,
+        origWidth: req.origWidth,
+        origHeight: req.origHeight,
+      });
       const fingerprint = computeImageFingerprint(req.rgba, req.width, req.height, req.exif);
       fingerprintCache.set(req.layerId, fingerprint);
 
@@ -334,9 +373,56 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
+    if (req.type === 'find-missing-wells') {
+      postProgress(req.id, 'Escaneando capas, estructuras circulares y zonas de confianza...', 30);
+      const sources: LayerRgbSampleSource[] = [];
+      for (const l of req.layers) {
+        const cached = rgbaCache.get(l.id);
+        if (!cached) continue;
+        sources.push({
+          id: l.id,
+          name: l.name,
+          origWidth: cached.origWidth,
+          origHeight: cached.origHeight,
+          transform: l.transform,
+          rgba: cached.rgba,
+          rgbaWidth: cached.rgbaWidth,
+          rgbaHeight: cached.rgbaHeight,
+        });
+      }
+
+      if (sources.length === 0) {
+        self.postMessage({
+          id: req.id,
+          type: 'error',
+          error: 'No hay capas visibles cargadas en el motor de análisis.',
+        } satisfies WorkerResponse);
+        return;
+      }
+
+      postProgress(req.id, 'Calculando mapa de probabilidad y candidatos de pozo...', 72);
+      const result = findMissingWellCandidates(
+        sources,
+        req.pozos,
+        req.confidenceZones,
+        req.negativeSamples,
+        req.config
+      );
+
+      self.postMessage({
+        id: req.id,
+        type: 'find-missing-wells-result',
+        candidates: result.candidates,
+        heatmap: result.heatmap,
+        analyzedLayerCount: result.analyzedLayerCount,
+      } satisfies WorkerResponse);
+      return;
+    }
+
     if (req.type === 'remove-image') {
       featureCache.delete(req.layerId);
       fingerprintCache.delete(req.layerId);
+      rgbaCache.delete(req.layerId);
       self.postMessage({ id: req.id, type: 'ok' } satisfies WorkerResponse);
       return;
     }
@@ -344,6 +430,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
     if (req.type === 'clear') {
       featureCache.clear();
       fingerprintCache.clear();
+      rgbaCache.clear();
       self.postMessage({ id: req.id, type: 'ok' } satisfies WorkerResponse);
       return;
     }
