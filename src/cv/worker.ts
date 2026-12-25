@@ -1,0 +1,242 @@
+import { extractFeatures } from './features';
+import { compareFingerprints, computeImageFingerprint } from './fingerprint';
+import { buildWorldAlignmentHypotheses, estimateAlignmentHypotheses } from './matcher';
+import type { FeatureBundle } from './types';
+import type {
+  AlignmentHypothesis,
+  ExifMetadata,
+  ImageFingerprint,
+  LayerTransform,
+  PhotoPairMatchSummary,
+} from '../types/project';
+
+export type WorkerRequest =
+  | {
+      id: string;
+      type: 'register-image';
+      layerId: string;
+      rgba: Uint8ClampedArray;
+      width: number;
+      height: number;
+      origWidth: number;
+      origHeight: number;
+      exif?: ExifMetadata;
+    }
+  | {
+      id: string;
+      type: 'align-pair';
+      refLayerId: string;
+      refTransform: LayerTransform;
+      targetLayerId: string;
+    }
+  | {
+      id: string;
+      type: 'analyze-all';
+      baseLayerId: string;
+      baseTransform: LayerTransform;
+      layerIds: string[];
+    }
+  | {
+      id: string;
+      type: 'remove-image';
+      layerId: string;
+    }
+  | {
+      id: string;
+      type: 'clear';
+    };
+
+export type WorkerResponse =
+  | {
+      id: string;
+      type: 'progress';
+      message: string;
+      percent: number;
+    }
+  | {
+      id: string;
+      type: 'register-result';
+      layerId: string;
+      fingerprint: ImageFingerprint;
+      keypointCount: number;
+    }
+  | {
+      id: string;
+      type: 'align-result';
+      refLayerId: string;
+      targetLayerId: string;
+      hypotheses: AlignmentHypothesis[];
+      totalMatches: number;
+    }
+  | {
+      id: string;
+      type: 'analyze-all-result';
+      summaries: PhotoPairMatchSummary[];
+    }
+  | {
+      id: string;
+      type: 'ok';
+    }
+  | {
+      id: string;
+      type: 'error';
+      error: string;
+    };
+
+const featureCache = new Map<string, FeatureBundle>();
+const fingerprintCache = new Map<string, ImageFingerprint>();
+
+function postProgress(id: string, message: string, percent: number) {
+  self.postMessage({ id, type: 'progress', message, percent } satisfies WorkerResponse);
+}
+
+self.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  const req = event.data;
+  try {
+    if (req.type === 'register-image') {
+      postProgress(req.id, 'Analizando rasgos visuales y puntos clave...', 25);
+      const fingerprint = computeImageFingerprint(req.rgba, req.width, req.height, req.exif);
+      fingerprintCache.set(req.layerId, fingerprint);
+
+      postProgress(req.id, 'Extrayendo descriptores multiescala...', 65);
+      const bundle = extractFeatures(
+        req.rgba,
+        req.width,
+        req.height,
+        undefined,
+        req.origWidth,
+        req.origHeight
+      );
+      featureCache.set(req.layerId, bundle);
+
+      self.postMessage({
+        id: req.id,
+        type: 'register-result',
+        layerId: req.layerId,
+        fingerprint,
+        keypointCount: bundle.keypoints.length,
+      } satisfies WorkerResponse);
+      return;
+    }
+
+    if (req.type === 'align-pair') {
+      const ref = featureCache.get(req.refLayerId);
+      const target = featureCache.get(req.targetLayerId);
+      if (!ref || !target) {
+        self.postMessage({
+          id: req.id,
+          type: 'error',
+          error: 'No se encontraron los descriptores de alguna de las imágenes.',
+        } satisfies WorkerResponse);
+        return;
+      }
+
+      postProgress(req.id, 'Comparando zonas similares entre fotos...', 35);
+      const { hypotheses: ransacResults, totalMatches } = estimateAlignmentHypotheses(
+        ref,
+        target,
+        3
+      );
+
+      postProgress(req.id, 'Calculando rotación, escala y superposición óptima...', 80);
+      const hypotheses = buildWorldAlignmentHypotheses(
+        { width: ref.origWidth, height: ref.origHeight, transform: req.refTransform },
+        { width: target.origWidth, height: target.origHeight },
+        ransacResults,
+        totalMatches
+      );
+
+      self.postMessage({
+        id: req.id,
+        type: 'align-result',
+        refLayerId: req.refLayerId,
+        targetLayerId: req.targetLayerId,
+        hypotheses,
+        totalMatches,
+      } satisfies WorkerResponse);
+      return;
+    }
+
+    if (req.type === 'analyze-all') {
+      const base = featureCache.get(req.baseLayerId);
+      const baseFp = fingerprintCache.get(req.baseLayerId);
+      if (!base) {
+        self.postMessage({
+          id: req.id,
+          type: 'error',
+          error: 'La foto base aún no está analizada.',
+        } satisfies WorkerResponse);
+        return;
+      }
+
+      const targets = req.layerIds.filter((id) => id !== req.baseLayerId);
+      const summaries: PhotoPairMatchSummary[] = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const targetId = targets[i];
+        postProgress(
+          req.id,
+          `Identificando coincidencias (${i + 1}/${targets.length})...`,
+          Math.round(((i + 0.3) / Math.max(1, targets.length)) * 100)
+        );
+        const target = featureCache.get(targetId);
+        const targetFp = fingerprintCache.get(targetId);
+        if (!target) continue;
+
+        const visualSimilarity =
+          baseFp && targetFp ? compareFingerprints(baseFp, targetFp) : 0;
+
+        const { hypotheses: ransacResults, totalMatches } = estimateAlignmentHypotheses(
+          base,
+          target,
+          2
+        );
+        const worldHyps = buildWorldAlignmentHypotheses(
+          { width: base.origWidth, height: base.origHeight, transform: req.baseTransform },
+          { width: target.origWidth, height: target.origHeight },
+          ransacResults,
+          totalMatches
+        );
+
+        const best = worldHyps[0];
+        summaries.push({
+          layerAId: req.baseLayerId,
+          layerBId: targetId,
+          visualSimilarity,
+          featureMatches: totalMatches,
+          inliers: best?.inliers ?? 0,
+          confidence: best?.confidence ?? 0,
+          recommended: Boolean(best && best.inliers >= 6 && best.confidence >= 0.35),
+          hypothesis: best,
+        });
+      }
+
+      self.postMessage({
+        id: req.id,
+        type: 'analyze-all-result',
+        summaries,
+      } satisfies WorkerResponse);
+      return;
+    }
+
+    if (req.type === 'remove-image') {
+      featureCache.delete(req.layerId);
+      fingerprintCache.delete(req.layerId);
+      self.postMessage({ id: req.id, type: 'ok' } satisfies WorkerResponse);
+      return;
+    }
+
+    if (req.type === 'clear') {
+      featureCache.clear();
+      fingerprintCache.clear();
+      self.postMessage({ id: req.id, type: 'ok' } satisfies WorkerResponse);
+      return;
+    }
+  } catch (err) {
+    self.postMessage({
+      id: req.id,
+      type: 'error',
+      error: err instanceof Error ? err.message : 'Error interno en el motor de visión.',
+    } satisfies WorkerResponse);
+  }
+};
